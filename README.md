@@ -15,8 +15,10 @@ anlegen bzw. verschieben kann – dazu Aufgaben in Google Tasks. Gebaut mit dem 
 | `delete_event` | Termin löschen (bei Serien nur das eine Vorkommen) | **ja** |
 | `list_task_lists` | Alle Aufgabenlisten mit ID | nein |
 | `list_tasks` | Aufgaben einer Liste (optional nach Fälligkeit gefiltert, auch erledigte) | nein |
-| `create_task` | Neue Aufgabe (optional mit Fälligkeitsdatum und Notizen) | **ja** |
+| `create_task_list` | Neue Aufgabenliste (Gruppe) | **ja** |
+| `create_task` | Neue Aufgabe (optional mit Fälligkeitsdatum, Notizen und als Unteraufgabe) | **ja** |
 | `update_task` | Aufgabe ändern, abhaken oder wieder öffnen | **ja** |
+| `move_task` | Aufgabe in eine andere Liste oder unter eine andere Aufgabe verschieben | **ja** |
 
 Die Google-Tasks-API kennt nur ein Fälligkeits**datum** (keine Uhrzeit) und keine Wiederholungen.
 

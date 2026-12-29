@@ -14,6 +14,7 @@ Niemals print() auf stdout im Serverbetrieb – Logs nur auf stderr.
 from __future__ import annotations
 
 import sys
+import threading
 from datetime import date, datetime, time, timedelta
 from pathlib import Path
 from zoneinfo import ZoneInfo
@@ -81,29 +82,32 @@ def load_credentials() -> Credentials:
     return creds
 
 
-_service = None
-_tasks_service = None
+# Der MCP-Server führt Tools in mehreren Threads aus, die HTTP-Verbindung der Google-Bibliothek
+# (httplib2) ist aber nicht threadsicher. Deshalb bekommt jeder Thread seine eigene.
+_services = threading.local()
+_credentials_lock = threading.Lock()  # nur ein Thread erneuert/schreibt token.json
 _tz_cache: dict[str, ZoneInfo] = {}
 
 
 def calendar():
-    global _service
-    if _service is None:
-        _service = build("calendar", "v3", credentials=load_credentials(), cache_discovery=False)
-    return _service
+    if not hasattr(_services, "calendar"):
+        with _credentials_lock:
+            creds = load_credentials()
+        _services.calendar = build("calendar", "v3", credentials=creds, cache_discovery=False)
+    return _services.calendar
 
 
 def tasks():
-    global _tasks_service
-    if _tasks_service is None:
-        creds = load_credentials()
+    if not hasattr(_services, "tasks"):
+        with _credentials_lock:
+            creds = load_credentials()
         if TASKS_SCOPE not in (creds.scopes or []):
             raise ToolError(
                 "Die Berechtigung für Google Tasks fehlt noch. Bitte einmalig im Terminal ausführen: "
                 f"{sys.executable} {Path(__file__).resolve()} auth – danach den Server über /mcp neu verbinden."
             )
-        _tasks_service = build("tasks", "v1", credentials=creds, cache_discovery=False)
-    return _tasks_service
+        _services.tasks = build("tasks", "v1", credentials=creds, cache_discovery=False)
+    return _services.tasks
 
 
 def calendar_tz(calendar_id: str) -> ZoneInfo:
@@ -249,7 +253,7 @@ mcp = MCPServer(
         "eines Termins zuerst mit list_events bzw. find_free_slots prüfen, ob die Zeit frei ist. "
         "Zeitangaben im ISO-8601-Format; ohne Zeitzone gilt die Zeitzone des Kalenders. "
         "Außerdem Zugriff auf Google Tasks: Aufgaben (To-dos zum Abhaken) auflisten, anlegen, "
-        "ändern und abhaken. Aufgaben haben nur ein Fälligkeitsdatum, keine Uhrzeit."
+        "ändern, abhaken und in Listen bzw. als Unteraufgaben gruppieren. Aufgaben haben nur ein Fälligkeitsdatum, keine Uhrzeit."
     ),
 )
 
@@ -516,8 +520,24 @@ def list_tasks(task_list_id: str = "@default", include_completed: bool = False,
 
 @mcp.tool(annotations=ToolAnnotations(read_only_hint=False, destructive_hint=False,
                                       idempotent_hint=False, open_world_hint=True))
+def create_task_list(title: str) -> dict:
+    """Legt eine neue Aufgabenliste (Gruppe) an. Vorher mit list_task_lists prüfen,
+    ob es sie schon gibt – Google erlaubt mehrere Listen mit gleichem Namen.
+
+    Args:
+        title: Name der Liste.
+    """
+    try:
+        new = tasks().tasklists().insert(body={"title": title}).execute()
+    except HttpError as e:
+        raise google_error(e) from e
+    return {"angelegt": {"id": new["id"], "name": new.get("title")}}
+
+
+@mcp.tool(annotations=ToolAnnotations(read_only_hint=False, destructive_hint=False,
+                                      idempotent_hint=False, open_world_hint=True))
 def create_task(title: str, due: str | None = None, notes: str | None = None,
-                task_list_id: str = "@default") -> dict:
+                parent_id: str | None = None, task_list_id: str = "@default") -> dict:
     """Legt eine neue Aufgabe in Google Tasks an.
 
     Args:
@@ -525,6 +545,7 @@ def create_task(title: str, due: str | None = None, notes: str | None = None,
         due: Optionales Fälligkeitsdatum, nur Datum ('2026-12-22'). Eine Uhrzeit ist nicht
              möglich; eine gewünschte Uhrzeit ggf. in title oder notes schreiben.
         notes: Optionale Notizen.
+        parent_id: Optional: ID der Aufgabe, unter der die neue als Unteraufgabe angelegt wird.
         task_list_id: ID der Aufgabenliste, Standard '@default'.
     """
     body = {"title": title}
@@ -533,7 +554,7 @@ def create_task(title: str, due: str | None = None, notes: str | None = None,
     if notes:
         body["notes"] = notes
     try:
-        task = tasks().tasks().insert(tasklist=task_list_id, body=body).execute()
+        task = tasks().tasks().insert(tasklist=task_list_id, parent=parent_id, body=body).execute()
     except HttpError as e:
         raise google_error(e) from e
     return {"angelegt": format_task(task)}
@@ -572,6 +593,30 @@ def update_task(task_id: str, title: str | None = None, due: str | None = None,
     except HttpError as e:
         raise google_error(e) from e
     return {"geändert": format_task(task)}
+
+
+@mcp.tool(annotations=ToolAnnotations(read_only_hint=False, destructive_hint=False,
+                                      idempotent_hint=True, open_world_hint=True))
+def move_task(task_id: str, to_list_id: str | None = None, parent_id: str | None = None,
+              task_list_id: str = "@default") -> dict:
+    """Verschiebt eine Aufgabe in eine andere Liste und/oder unter eine andere Aufgabe.
+
+    Ohne parent_id landet die Aufgabe auf der obersten Ebene; eine Unteraufgabe wird so
+    wieder eigenständig. Google erlaubt nur eine Ebene Unteraufgaben. Wiederkehrende
+    Aufgaben lassen sich nicht zwischen Listen verschieben.
+
+    Args:
+        task_id: ID der Aufgabe (aus list_tasks).
+        to_list_id: ID der Zielliste. Ohne Angabe bleibt die Aufgabe in ihrer Liste.
+        parent_id: ID der übergeordneten Aufgabe (muss in der Zielliste liegen).
+        task_list_id: ID der Liste, in der die Aufgabe jetzt liegt, Standard '@default'.
+    """
+    try:
+        task = tasks().tasks().move(tasklist=task_list_id, task=task_id, parent=parent_id,
+                                    destinationTasklist=to_list_id).execute()
+    except HttpError as e:
+        raise google_error(e) from e
+    return {"verschoben": format_task(task)}
 
 
 if __name__ == "__main__":

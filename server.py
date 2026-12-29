@@ -1,4 +1,4 @@
-"""MCP-Server für Google Kalender.
+"""MCP-Server für Google Kalender und Google Tasks.
 
 Start als MCP-Server (so ruft Claude ihn auf):   python server.py
 Einmalige Anmeldung bei Google:                python server.py auth
@@ -28,8 +28,11 @@ from mcp.server.mcpserver.exceptions import ToolError
 from mcp.types import ToolAnnotations
 
 # Nur Termine lesen/schreiben – kein Zugriff auf Kalender-Einstellungen, Freigaben etc.
+# Dazu Aufgaben (Google Tasks) lesen/schreiben.
+TASKS_SCOPE = "https://www.googleapis.com/auth/tasks"
 SCOPES = ["https://www.googleapis.com/auth/calendar.events",
-          "https://www.googleapis.com/auth/calendar.readonly"]
+          "https://www.googleapis.com/auth/calendar.readonly",
+          TASKS_SCOPE]
 CONFIG_DIR = Path.home() / ".config" / "gcal-mcp"
 CREDENTIALS_FILE = CONFIG_DIR / "credentials.json"
 TOKEN_FILE = CONFIG_DIR / "token.json"
@@ -60,7 +63,9 @@ def load_credentials() -> Credentials:
             "Nicht bei Google angemeldet. Bitte einmalig im Terminal ausführen: "
             f"{sys.executable} {Path(__file__).resolve()} auth"
         )
-    creds = Credentials.from_authorized_user_file(str(TOKEN_FILE), SCOPES)
+    # Ohne SCOPES: Es gelten die im Token gespeicherten Berechtigungen. So funktioniert der
+    # Kalender auch mit einem älteren Token weiter, dem die Tasks-Berechtigung noch fehlt.
+    creds = Credentials.from_authorized_user_file(str(TOKEN_FILE))
     if not creds.valid:
         if creds.expired and creds.refresh_token:
             try:
@@ -77,6 +82,7 @@ def load_credentials() -> Credentials:
 
 
 _service = None
+_tasks_service = None
 _tz_cache: dict[str, ZoneInfo] = {}
 
 
@@ -85,6 +91,19 @@ def calendar():
     if _service is None:
         _service = build("calendar", "v3", credentials=load_credentials(), cache_discovery=False)
     return _service
+
+
+def tasks():
+    global _tasks_service
+    if _tasks_service is None:
+        creds = load_credentials()
+        if TASKS_SCOPE not in (creds.scopes or []):
+            raise ToolError(
+                "Die Berechtigung für Google Tasks fehlt noch. Bitte einmalig im Terminal ausführen: "
+                f"{sys.executable} {Path(__file__).resolve()} auth – danach den Server über /mcp neu verbinden."
+            )
+        _tasks_service = build("tasks", "v1", credentials=creds, cache_discovery=False)
+    return _tasks_service
 
 
 def calendar_tz(calendar_id: str) -> ZoneInfo:
@@ -185,6 +204,31 @@ def moved_times(current: dict, start: str | None, end: str | None) -> tuple[str,
     return start, (new_s + (parse(old_e) - parse(old_s))).isoformat()
 
 
+def format_task(task: dict) -> dict:
+    """Reduziert eine Google-Aufgabe auf die für Claude relevanten Felder."""
+    out = {
+        "id": task["id"],
+        "titel": task.get("title") or "(ohne Titel)",
+        "erledigt": task.get("status") == "completed",
+        # Google liefert immer 00:00 UTC – nur das Datum hat eine Bedeutung
+        "fällig": task["due"][:10] if task.get("due") else None,
+    }
+    if task.get("notes"):
+        out["notizen"] = task["notes"]
+    if task.get("parent"):
+        out["unteraufgabe_von"] = task["parent"]
+    return out
+
+
+def due_value(due: str) -> str:
+    """Fälligkeitsdatum für die Tasks-API. Uhrzeiten würde Google stillschweigend verwerfen."""
+    day = parse_date(due)
+    if day is None:
+        raise ToolError(f"Ungültiges Fälligkeitsdatum '{due}' – bitte nur ein Datum angeben, "
+                        "z.B. 2026-12-22 (Uhrzeiten unterstützt die Google-Tasks-API nicht).")
+    return f"{day.isoformat()}T00:00:00.000Z"
+
+
 def invalidate_hook_cache() -> None:
     """Hook-Cache löschen, damit der Hook beim nächsten Mal frisch bei Google nachfragt."""
     HOOK_CACHE_FILE.unlink(missing_ok=True)
@@ -203,7 +247,9 @@ mcp = MCPServer(
     instructions=(
         "Zugriff auf den Google Kalender des Nutzers. Vor dem Anlegen oder Verschieben "
         "eines Termins zuerst mit list_events bzw. find_free_slots prüfen, ob die Zeit frei ist. "
-        "Zeitangaben im ISO-8601-Format; ohne Zeitzone gilt die Zeitzone des Kalenders."
+        "Zeitangaben im ISO-8601-Format; ohne Zeitzone gilt die Zeitzone des Kalenders. "
+        "Außerdem Zugriff auf Google Tasks: Aufgaben (To-dos zum Abhaken) auflisten, anlegen, "
+        "ändern und abhaken. Aufgaben haben nur ein Fälligkeitsdatum, keine Uhrzeit."
     ),
 )
 
@@ -415,6 +461,117 @@ def delete_event(event_id: str, calendar_id: str = "primary") -> dict:
         raise google_error(err) from err
     invalidate_hook_cache()
     return {"gelöscht": format_event(ev)}
+
+
+# ---------------------------------------------------------------------------
+# Google Tasks
+# ---------------------------------------------------------------------------
+
+@mcp.tool(annotations=READ_ONLY)
+def list_task_lists() -> list[dict]:
+    """Listet alle Aufgabenlisten (Google Tasks) mit ID und Name auf.
+    Die ID kann bei den anderen Aufgaben-Tools als task_list_id verwendet werden
+    (Standard: '@default' = Hauptliste)."""
+    try:
+        items = tasks().tasklists().list(maxResults=100).execute().get("items", [])
+    except HttpError as e:
+        raise google_error(e) from e
+    return [{"id": t["id"], "name": t.get("title")} for t in items]
+
+
+@mcp.tool(annotations=READ_ONLY)
+def list_tasks(task_list_id: str = "@default", include_completed: bool = False,
+               due_from: str | None = None, due_until: str | None = None) -> list[dict]:
+    """Listet Aufgaben einer Liste auf, sortiert nach Fälligkeit (ohne Datum zuletzt).
+
+    Args:
+        task_list_id: ID der Aufgabenliste, Standard '@default'.
+        include_completed: Auch erledigte Aufgaben anzeigen.
+        due_from: Nur Aufgaben, die ab diesem Datum fällig sind ('2026-12-22', einschließlich).
+        due_until: Nur Aufgaben, die bis zu diesem Datum fällig sind (einschließlich).
+            Mit due_from/due_until entfallen Aufgaben ohne Fälligkeitsdatum.
+    """
+    lo = due_value(due_from)[:10] if due_from else None
+    hi = due_value(due_until)[:10] if due_until else None
+    items, page = [], None
+    try:
+        while True:
+            result = tasks().tasks().list(
+                tasklist=task_list_id, maxResults=100, pageToken=page,
+                showCompleted=include_completed,
+                showHidden=include_completed,  # in der Google-App abgehakte gelten als "hidden"
+            ).execute()
+            items += result.get("items", [])
+            page = result.get("nextPageToken")
+            if not page:
+                break
+    except HttpError as e:
+        raise google_error(e) from e
+    out = [format_task(t) for t in items]
+    if lo or hi:
+        out = [t for t in out if t["fällig"]
+               and (not lo or t["fällig"] >= lo) and (not hi or t["fällig"] <= hi)]
+    return sorted(out, key=lambda t: t["fällig"] or "9999")
+
+
+@mcp.tool(annotations=ToolAnnotations(read_only_hint=False, destructive_hint=False,
+                                      idempotent_hint=False, open_world_hint=True))
+def create_task(title: str, due: str | None = None, notes: str | None = None,
+                task_list_id: str = "@default") -> dict:
+    """Legt eine neue Aufgabe in Google Tasks an.
+
+    Args:
+        title: Titel der Aufgabe.
+        due: Optionales Fälligkeitsdatum, nur Datum ('2026-12-22'). Eine Uhrzeit ist nicht
+             möglich; eine gewünschte Uhrzeit ggf. in title oder notes schreiben.
+        notes: Optionale Notizen.
+        task_list_id: ID der Aufgabenliste, Standard '@default'.
+    """
+    body = {"title": title}
+    if due:
+        body["due"] = due_value(due)
+    if notes:
+        body["notes"] = notes
+    try:
+        task = tasks().tasks().insert(tasklist=task_list_id, body=body).execute()
+    except HttpError as e:
+        raise google_error(e) from e
+    return {"angelegt": format_task(task)}
+
+
+@mcp.tool(annotations=ToolAnnotations(read_only_hint=False, destructive_hint=True,
+                                      idempotent_hint=True, open_world_hint=True))
+def update_task(task_id: str, title: str | None = None, due: str | None = None,
+                notes: str | None = None, completed: bool | None = None,
+                task_list_id: str = "@default") -> dict:
+    """Ändert eine Aufgabe oder hakt sie ab. Nur angegebene Felder werden geändert.
+
+    Args:
+        task_id: ID der Aufgabe (aus list_tasks).
+        title: Neuer Titel.
+        due: Neues Fälligkeitsdatum, nur Datum ('2026-12-22'). Leerer Text '' entfernt es.
+        notes: Neue Notizen (ersetzt die bisherigen).
+        completed: True = abhaken, False = wieder öffnen.
+        task_list_id: ID der Aufgabenliste, in der die Aufgabe liegt, Standard '@default'.
+    """
+    patch: dict = {}
+    if title is not None:
+        patch["title"] = title
+    if due is not None:
+        patch["due"] = due_value(due) if due else None
+    if notes is not None:
+        patch["notes"] = notes
+    if completed is not None:
+        patch["status"] = "completed" if completed else "needsAction"
+        if not completed:
+            patch["completed"] = None
+    if not patch:
+        raise ToolError("Nichts zu ändern – keine Felder angegeben.")
+    try:
+        task = tasks().tasks().patch(tasklist=task_list_id, task=task_id, body=patch).execute()
+    except HttpError as e:
+        raise google_error(e) from e
+    return {"geändert": format_task(task)}
 
 
 if __name__ == "__main__":

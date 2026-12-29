@@ -1,7 +1,7 @@
-# gcal-mcp – Google Kalender als MCP-Server
+# gcal-mcp – Google Kalender und Tasks als MCP-Server
 
 Ein kleiner MCP-Server, über den Claude deinen Google Kalender lesen und Termine
-anlegen bzw. verschieben kann. Gebaut mit dem offiziellen Python-SDK `mcp` (v2, `MCPServer`).
+anlegen bzw. verschieben kann – dazu Aufgaben in Google Tasks. Gebaut mit dem offiziellen Python-SDK `mcp` (v2, `MCPServer`).
 
 ## Tools
 
@@ -13,6 +13,12 @@ anlegen bzw. verschieben kann. Gebaut mit dem offiziellen Python-SDK `mcp` (v2, 
 | `create_event` | Neuer Termin (optional `busy=false` = nicht blockierend; reines Datum = ganztägig, Ende exklusiv) | **ja** |
 | `update_event` | Termin ändern / verschieben (Dauer bleibt erhalten, wenn nur `start` angegeben; Umstellen ganztägig ↔ Uhrzeit mit `start` und `end`) | **ja** |
 | `delete_event` | Termin löschen (bei Serien nur das eine Vorkommen) | **ja** |
+| `list_task_lists` | Alle Aufgabenlisten mit ID | nein |
+| `list_tasks` | Aufgaben einer Liste (optional nach Fälligkeit gefiltert, auch erledigte) | nein |
+| `create_task` | Neue Aufgabe (optional mit Fälligkeitsdatum und Notizen) | **ja** |
+| `update_task` | Aufgabe ändern, abhaken oder wieder öffnen | **ja** |
+
+Die Google-Tasks-API kennt nur ein Fälligkeits**datum** (keine Uhrzeit) und keine Wiederholungen.
 
 `delete_event` bewusst NICHT in die Dauerfreigabe aufnehmen – Löschen soll immer nachfragen.
 
@@ -24,6 +30,7 @@ anlegen bzw. verschieben kann. Gebaut mit dem offiziellen Python-SDK `mcp` (v2, 
 
 1. <https://console.cloud.google.com/> öffnen → oben Projektauswahl → **Neues Projekt**, z.B. `gcal-mcp`.
 2. **APIs & Dienste → Bibliothek** → „Google Calendar API“ suchen → **Aktivieren**.
+   Dasselbe für die „Google Tasks API“.
 3. **APIs & Dienste → OAuth-Zustimmungsbildschirm** (heißt teils „Google Auth Platform“):
    - Nutzertyp **Extern**, App-Name z.B. `gcal-mcp`, deine E-Mail als Support- und Entwickler-Kontakt.
    - Unter **Zielgruppe / Testnutzer** deine eigene Google-Adresse hinzufügen.
@@ -54,6 +61,9 @@ cd ~/Projekte/KI/gcal-mcp
 Der Browser öffnet sich, du stimmst zu, danach liegt `~/.config/gcal-mcp/token.json` da.
 Der Server erneuert den Zugriffstoken ab dann selbst.
 
+Kommt eine Berechtigung dazu (z.B. Google Tasks), `auth` erneut ausführen und den Server in
+Claude Code über `/mcp` neu verbinden. Bis dahin funktioniert der Kalender mit dem alten Token weiter.
+
 ### 3. Bei Claude Code registrieren
 
 ```bash
@@ -75,7 +85,9 @@ Lese-Tools dauerhaft erlauben, schreibende Tools weiter einzeln bestätigen – 
     "allow": [
       "mcp__google-calendar__list_calendars",
       "mcp__google-calendar__list_events",
-      "mcp__google-calendar__find_free_slots"
+      "mcp__google-calendar__find_free_slots",
+      "mcp__google-calendar__list_task_lists",
+      "mcp__google-calendar__list_tasks"
     ]
   }
 }
@@ -97,7 +109,7 @@ Lese-Tools dauerhaft erlauben, schreibende Tools weiter einzeln bestätigen – 
   werden im SDK v2 absichtlich verschluckt (nur „Error executing tool …“), damit keine
   internen Details nach außen gehen.
 - **OAuth:** `credentials.json` identifiziert *die App*, `token.json` enthält *deine*
-  Zustimmung (Refresh-Token). Wer `token.json` hat, kann deine Termine lesen und ändern –
+  Zustimmung (Refresh-Token). Wer `token.json` hat, kann deine Termine und Aufgaben lesen und ändern –
   also wie ein Passwort behandeln. Zugriff entziehen: <https://myaccount.google.com/permissions>.
 
 ### Manuell testen

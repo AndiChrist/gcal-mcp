@@ -10,8 +10,8 @@ anlegen bzw. verschieben kann. Gebaut mit dem offiziellen Python-SDK `mcp` (v2, 
 | `list_calendars` | Alle Kalender mit ID und Zeitzone | nein |
 | `list_events` | Termine in einem Zeitraum (optional mit Suchbegriff) | nein |
 | `find_free_slots` | Freie Zeitfenster einer Mindestdauer (Standard 08–18 Uhr, Mo–Fr) | nein |
-| `create_event` | Neuer Termin (optional `busy=false` = nicht blockierend) | **ja** |
-| `update_event` | Termin ändern / verschieben (Dauer bleibt erhalten, wenn nur `start` angegeben) | **ja** |
+| `create_event` | Neuer Termin (optional `busy=false` = nicht blockierend; reines Datum = ganztägig, Ende exklusiv) | **ja** |
+| `update_event` | Termin ändern / verschieben (Dauer bleibt erhalten, wenn nur `start` angegeben; Umstellen ganztägig ↔ Uhrzeit mit `start` und `end`) | **ja** |
 | `delete_event` | Termin löschen (bei Serien nur das eine Vorkommen) | **ja** |
 
 `delete_event` bewusst NICHT in die Dauerfreigabe aufnehmen – Löschen soll immer nachfragen.

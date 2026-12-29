@@ -133,11 +133,56 @@ def format_event(ev: dict) -> dict:
     return out
 
 
-def time_body(start: datetime, end: datetime, tz: ZoneInfo) -> tuple[dict, dict]:
-    return (
-        {"dateTime": start.isoformat(), "timeZone": str(tz)},
-        {"dateTime": end.isoformat(), "timeZone": str(tz)},
-    )
+def parse_date(value: str) -> date | None:
+    """Reines Datum ('2026-12-24') -> date, sonst (mit Uhrzeit oder ungültig) None."""
+    try:
+        return date.fromisoformat(value)
+    except ValueError:
+        return None
+
+
+def time_body(start: str, end: str, tz: ZoneInfo) -> tuple[dict, dict]:
+    """Start/Ende für die Google-API. Zwei reine Datumsangaben ergeben einen ganztägigen
+    Termin (Ende exklusiv), zwei Angaben mit Uhrzeit einen normalen.
+
+    Die jeweils anderen Felder werden auf None gesetzt, damit patch() einen Termin
+    zwischen ganztägig und Uhrzeit umstellen kann."""
+    s_day, e_day = parse_date(start), parse_date(end)
+    if (s_day is None) != (e_day is None):
+        # erst parsen, damit ungültige Angaben die passende Meldung bekommen
+        parse_dt(start, tz), parse_dt(end, tz)
+        raise ToolError("Beginn und Ende müssen beide ein reines Datum (ganztägig) "
+                        "oder beide eine Uhrzeit haben.")
+    if s_day and e_day:
+        if e_day <= s_day:
+            raise ToolError("Ende muss nach dem Beginn liegen. Bei ganztägigen Terminen ist das "
+                            "Ende exklusiv, also der Tag NACH dem letzten Tag.")
+        return tuple({"date": d.isoformat(), "dateTime": None, "timeZone": None}
+                     for d in (s_day, e_day))
+    s, e = parse_dt(start, tz), parse_dt(end, tz)
+    if e <= s:
+        raise ToolError("Ende muss nach dem Beginn liegen.")
+    return tuple({"dateTime": t.isoformat(), "timeZone": str(tz), "date": None} for t in (s, e))
+
+
+def moved_times(current: dict, start: str | None, end: str | None) -> tuple[str, str]:
+    """Ergänzt beim Verschieben die fehlende Angabe aus dem bestehenden Termin.
+    Nur start: Dauer bleibt erhalten. Nur end: Beginn bleibt erhalten."""
+    if start and end:
+        return start, end
+    all_day = "date" in current["start"]
+    if (parse_date(start or end) is not None) != all_day:
+        raise ToolError(f"Der Termin ist {'ganztägig' if all_day else 'nicht ganztägig'}. "
+                        "Zum Umstellen bitte start und end angeben.")
+    key, parse = ("date", date.fromisoformat) if all_day else ("dateTime", datetime.fromisoformat)
+    old_s, old_e = current["start"][key], current["end"][key]
+    if end:
+        return old_s, end
+    try:
+        new_s = parse(start)
+    except ValueError:
+        raise ToolError(f"Ungültige Zeitangabe '{start}' – bitte ISO-8601 verwenden, z.B. 2026-12-22T14:00")
+    return start, (new_s + (parse(old_e) - parse(old_s))).isoformat()
 
 
 def invalidate_hook_cache() -> None:
@@ -276,8 +321,10 @@ def create_event(summary: str, start: str, end: str,
 
     Args:
         summary: Titel des Termins.
-        start: Beginn, ISO-8601 (z.B. '2026-12-22T14:00').
-        end: Ende, ISO-8601.
+        start: Beginn, ISO-8601 (z.B. '2026-12-22T14:00'). Reines Datum ('2026-12-22')
+               = ganztägiger Termin; dann muss auch end ein reines Datum sein.
+        end: Ende, ISO-8601. Bei ganztägigen Terminen EXKLUSIV, also der Tag nach dem
+             letzten Tag (11.–15.01. → start '2027-01-11', end '2027-01-16').
         description: Optionale Beschreibung.
         location: Optionaler Ort.
         busy: True (Standard) = Zeit als "beschäftigt" blockieren. False = nicht blockierend
@@ -287,11 +334,8 @@ def create_event(summary: str, start: str, end: str,
     """
     try:
         tz = calendar_tz(calendar_id)
-        s, e = parse_dt(start, tz), parse_dt(end, tz)
-        if e <= s:
-            raise ToolError("Ende muss nach dem Beginn liegen.")
         body = {"summary": summary}
-        body["start"], body["end"] = time_body(s, e, tz)
+        body["start"], body["end"] = time_body(start, end, tz)
         if description:
             body["description"] = description
         if location:
@@ -314,12 +358,13 @@ def update_event(event_id: str, start: str | None = None, end: str | None = None
     """Ändert oder verschiebt einen bestehenden Termin. Nur angegebene Felder werden geändert.
 
     Zum Verschieben start (und optional end) angeben. Wird nur start angegeben,
-    bleibt die bisherige Dauer erhalten.
+    bleibt die bisherige Dauer erhalten. Zum Umstellen zwischen ganztägig und Uhrzeit
+    start und end angeben: beide als reines Datum = ganztägig, beide mit Uhrzeit = normal.
 
     Args:
         event_id: ID des Termins (aus list_events).
-        start: Neuer Beginn, ISO-8601.
-        end: Neues Ende, ISO-8601.
+        start: Neuer Beginn, ISO-8601 (reines Datum = ganztägig).
+        end: Neues Ende, ISO-8601. Bei ganztägigen Terminen exklusiv (Tag nach dem letzten Tag).
         summary: Neuer Titel.
         description: Neue Beschreibung.
         location: Neuer Ort.
@@ -331,15 +376,8 @@ def update_event(event_id: str, start: str | None = None, end: str | None = None
         patch: dict = {}
         if start or end:
             current = calendar().events().get(calendarId=calendar_id, eventId=event_id).execute()
-            if "date" in current.get("start", {}):
-                raise ToolError("Ganztägige Termine können mit diesem Tool nicht verschoben werden.")
-            old_s = datetime.fromisoformat(current["start"]["dateTime"])
-            old_e = datetime.fromisoformat(current["end"]["dateTime"])
-            new_s = parse_dt(start, tz) if start else old_s
-            new_e = parse_dt(end, tz) if end else new_s + (old_e - old_s)
-            if new_e <= new_s:
-                raise ToolError("Ende muss nach dem Beginn liegen.")
-            patch["start"], patch["end"] = time_body(new_s, new_e, tz)
+            new_start, new_end = moved_times(current, start, end)
+            patch["start"], patch["end"] = time_body(new_start, new_end, tz)
         for key, val in (("summary", summary), ("description", description), ("location", location)):
             if val is not None:
                 patch[key] = val
